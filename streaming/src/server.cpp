@@ -11,6 +11,7 @@
 #include <mutex>
 #include <thread>
 #include <vector>
+#include <franka/exception.h>
 #include <franka/robot.h>
 
 namespace {
@@ -18,6 +19,12 @@ volatile std::sig_atomic_t interrupted = 0;
 void interrupt(int) { interrupted = 1; }
 
 using namespace streaming;
+
+std::string transport_failure_message(const std::string& detail) {
+    return "FCI transport failed: " + detail +
+           ". Check robot/FCI readiness and the robot network, then restart the streaming server. "
+           "No automatic reconnection or error recovery was attempted.";
+}
 
 class RobotSession {
 public:
@@ -29,12 +36,18 @@ public:
     }
     ~RobotSession() { stop(); }
 
+    bool transport_failed() const { return transport_failed_; }
+
     void request_stop() {
         stop_requested_ = true;
         if (gripper_) gripper_->cancel();
     }
 
     Json handle(const Json& request) {
+        if (transport_failed_) {
+            std::lock_guard lock(mutex_);
+            throw FatalSessionError(fault_);
+        }
         const auto op = request.at("op").get<std::string>();
         if (op == "start") {
             if (request.value("require_gripper", false) && !gripper_)
@@ -122,6 +135,7 @@ private:
         if (ready_ && running_ && !interrupted) return;
         stop();
         std::lock_guard lock(mutex_);
+        if (transport_failed_) throw FatalSessionError(fault_);
         throw std::runtime_error(fault_.empty() ? "stream startup interrupted or timed out" : fault_);
     }
 
@@ -160,6 +174,11 @@ private:
                 const franka::JointVelocities command(velocity);
                 return control.finished ? franka::MotionFinished(command) : command;
             }, franka::ControllerMode::kJointImpedance, true, 100.);
+        } catch (const franka::NetworkException& exc) {
+            std::lock_guard lock(mutex_);
+            fault_ = transport_failure_message(exc.what());
+            transport_failed_ = true;
+            std::cerr << "stream failed: " << fault_ << '\n';
         } catch (const std::exception& exc) {
             // Throwing out of the callback aborts control through libfranka.
             // Never pretend a discontinuous zero command was a smooth stop.
@@ -208,6 +227,7 @@ private:
     std::unique_ptr<GripperSession> gripper_;
     std::thread worker_;
     std::atomic_bool running_{false}, ready_{false}, stop_requested_{false};
+    std::atomic_bool transport_failed_{false};
     std::mutex mutex_;
     franka::RobotState state_{};
     Clock::time_point sampled_{};
@@ -251,16 +271,24 @@ int main(int argc, char** argv) {
         Network network(io, {address, static_cast<unsigned short>(port)},
                         [&](const Json& request) {
                             try { return robot.handle(request); }
+                            catch (const franka::NetworkException& exc) {
+                                robot.request_stop();
+                                const auto message = transport_failure_message(exc.what());
+                                std::cerr << message << '\n';
+                                throw FatalSessionError(message);
+                            }
                             catch (...) { robot.request_stop(); throw; }
                         },
                         [&] { robot.request_stop(); });
         std::cout << "Streaming server on " << address << ':' << port << '\n';
-        while (!interrupted) {
+        while (!interrupted && !network.failed() &&
+               (!robot.transport_failed() || network.fatal_reply_pending())) {
             io.run_for(std::chrono::milliseconds(20));
             io.restart();
         }
         network.shutdown(); // cancels socket reads before waiting for braking
         robot.stop();
+        return network.failed() || robot.transport_failed() ? 1 : 0;
     } catch (const std::exception& exc) {
         std::cerr << exc.what() << '\n';
         return 1;

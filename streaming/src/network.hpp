@@ -2,6 +2,7 @@
 
 #include <functional>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <asio.hpp>
@@ -10,6 +11,12 @@
 namespace streaming {
 using Json = nlohmann::json;
 using Tcp = asio::ip::tcp;
+
+// A broken robot session must not be reused or silently reconnected.
+class FatalSessionError : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
 
 // All network operations belong to one io_context thread. Cancellation does not
 // depend on another message arriving. Robot work lives on a separate thread.
@@ -22,6 +29,8 @@ public:
     }
 
     unsigned short port() const { return acceptor_.local_endpoint().port(); }
+    bool failed() const { return failed_; }
+    bool fatal_reply_pending() const { return fatal_reply_pending_; }
 
     void shutdown() {
         std::error_code ignored;
@@ -69,15 +78,28 @@ private:
                 std::istream stream(&client->input);
                 std::getline(stream, line);
                 Json response;
+                bool fatal = false;
                 try {
                     response = request_(Json::parse(line));
                     response["ok"] = true;
+                } catch (const FatalSessionError& exc) {
+                    response = {{"ok", false}, {"error", exc.what()}, {"restart_required", true}};
+                    fatal = true;
+                    fatal_reply_pending_ = true;
                 } catch (const std::exception& exc) {
                     response = {{"ok", false}, {"error", exc.what()}};
                 }
                 client->output = response.dump() + "\n";
                 asio::async_write(client->socket, asio::buffer(client->output),
-                    [this, client](std::error_code error, std::size_t) {
+                    [this, client, fatal](std::error_code error, std::size_t) {
+                        if (fatal) {
+                            // Finish the error reply before closing the listener/client.
+                            // A failed write is still fatal; never accept another owner.
+                            fatal_reply_pending_ = false;
+                            failed_ = true;
+                            shutdown();
+                            return;
+                        }
                         if (client != client_) return;
                         if (error) drop(client);
                         else read(client);
@@ -89,5 +111,7 @@ private:
     std::shared_ptr<Client> client_;
     std::function<Json(const Json&)> request_;
     std::function<void()> disconnect_;
+    bool failed_ = false; // Owned by the io_context thread, like the sockets.
+    bool fatal_reply_pending_ = false;
 };
 } // namespace streaming

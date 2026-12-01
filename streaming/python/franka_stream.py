@@ -41,7 +41,10 @@ class FrankaStream:
                         raise ValueError("oversized server response")
                     chunk = self._socket.recv(4096 - len(self._buffer))
                     if not chunk:
-                        raise ConnectionError("server disconnected")
+                        raise ConnectionError(
+                            "streaming server disconnected; check its terminal for robot/FCI "
+                            "errors before restarting the server"
+                        )
                     self._buffer.extend(chunk)
                 line, _, remaining = self._buffer.partition(b"\n")
                 self._buffer = bytearray(remaining)
@@ -54,6 +57,8 @@ class FrankaStream:
                 self._disconnect()
                 raise
             if not response["ok"]:
+                if response.get("restart_required") is True:
+                    self._disconnect()
                 raise RuntimeError(response.get("error", "server rejected request"))
             return response
 

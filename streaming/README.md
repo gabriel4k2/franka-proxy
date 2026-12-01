@@ -63,6 +63,16 @@ Constructing the client connects but does not start control.
 Normal context-manager exit also closes the client. After stopping, call `start()`
 explicitly before sending more targets. There is no automatic error recovery.
 
+A libfranka **network/transport exception is fatal**: a request failure returns
+`ok=false`, `restart_required=true` and a diagnostic, then closes the client and
+listener. A transport exception in the arm-control worker also terminates the
+server. Exit status is nonzero; no libfranka object is silently reconnected or
+reused. Python closes its connection on a restart-required reply and never retries.
+Check the robot/FCI state and network, then restart the server manually. This does
+not recover a reflex or fix real-time timing. Idle disconnects are detected on the
+next state/control operation, not by background idle polling. Ordinary validation
+errors and non-network control/reflex failures retain their existing handling.
+
 **Targets replace each other; they are not queued.** Pace your updates rather
 than submitting a trajectory in a tight loop. The server owns the 1 kHz loop.
 

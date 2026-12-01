@@ -151,6 +151,37 @@ void test_network() {
     require(bool(error), "shutdown must unblock an idle connection");
     runner.thread.join();
     require(disconnected == 2, "shutdown must also request stop");
+
+    // A fatal robot-session error must reach the owner before the listener exits.
+    asio::io_context fatal_io;
+    std::atomic_int fatal_disconnects{0};
+    Network fatal_network(fatal_io, {asio::ip::address_v4::loopback(), 0},
+                          [](const Json&) -> Json {
+                              throw FatalSessionError("FCI transport failed; restart the streaming server");
+                          },
+                          [&] { ++fatal_disconnects; });
+    const auto fatal_port = fatal_network.port();
+    Runner fatal_runner(fatal_io, fatal_network);
+    Tcp::socket fatal_socket(client_io);
+    fatal_socket.connect({asio::ip::address_v4::loopback(), fatal_port});
+    asio::write(fatal_socket, asio::buffer(std::string("{\"op\":\"state\"}\n")));
+    asio::streambuf fatal_buffer;
+    asio::read_until(fatal_socket, fatal_buffer, '\n');
+    std::string fatal_line;
+    std::istream fatal_input(&fatal_buffer);
+    std::getline(fatal_input, fatal_line);
+    const auto fatal_reply = Json::parse(fatal_line);
+    require(fatal_reply.at("ok") == false && fatal_reply.at("restart_required") == true &&
+                fatal_reply.at("error") == "FCI transport failed; restart the streaming server",
+            "fatal error must include the restart instruction");
+    fatal_socket.read_some(asio::buffer(&byte, 1), error);
+    require(bool(error), "fatal error must close the client after its reply");
+    fatal_runner.thread.join();
+    require(fatal_network.failed() && !fatal_network.fatal_reply_pending() && fatal_disconnects == 1,
+            "fatal error must terminate networking and request stop exactly once");
+    Tcp::socket late_client(client_io);
+    late_client.connect({asio::ip::address_v4::loopback(), fatal_port}, error);
+    require(bool(error), "a broken session must not accept a replacement client");
 }
 
 int main() {

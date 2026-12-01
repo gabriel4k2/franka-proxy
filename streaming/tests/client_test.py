@@ -68,6 +68,40 @@ class ClientTest(unittest.TestCase):
             self.assertEqual(client.set_target([0.0] * 7), 2)
         self.assertEqual(operations, ["start", "target", "target", "stop"])
 
+    def test_restart_required_closes_without_retry_or_stop(self):
+        def serve(connection):
+            with connection.makefile("rb") as stream:
+                self.assertEqual(json.loads(stream.readline()), {"op": "start"})
+                connection.sendall(b'{"ok":true,"status":"holding"}\n')
+                self.assertEqual(json.loads(stream.readline()), {"op": "state"})
+                connection.sendall(json.dumps({
+                    "ok": False,
+                    "error": "FCI transport failed; restart the streaming server",
+                    "restart_required": True,
+                }).encode() + b"\n")
+                self.assertEqual(stream.read(), b"")
+
+        port = self.endpoint(serve)
+        with FrankaStream("127.0.0.1", port) as client:
+            client.start()  # Fake endpoint only: fatal replies must also clear _started.
+            with self.assertRaisesRegex(RuntimeError, "restart the streaming server"):
+                client.get_state()
+            with self.assertRaisesRegex(RuntimeError, "closed"):
+                client.get_state()
+
+    def test_server_eof_explains_where_to_check(self):
+        def serve(connection):
+            with connection.makefile("rb") as stream:
+                self.assertEqual(json.loads(stream.readline()), {"op": "state"})
+                # Leaving closes the socket, as on a fatal background FCI failure.
+
+        port = self.endpoint(serve)
+        with FrankaStream("127.0.0.1", port) as client:
+            with self.assertRaisesRegex(ConnectionError, "terminal for robot/FCI errors"):
+                client.get_state()
+            with self.assertRaisesRegex(RuntimeError, "closed"):
+                client.get_state()
+
     def test_timeout_closes_ambiguous_connection(self):
         def serve(connection):
             with connection.makefile("rb") as stream:
