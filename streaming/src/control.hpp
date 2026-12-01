@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <deque>
 #include <stdexcept>
 #include <string>
 #include <ruckig/ruckig.hpp>
@@ -45,6 +46,39 @@ inline bool near_zero(const Joints& values, double tolerance) {
             return false;
     return true;
 }
+
+// Windows gives no real-time guarantee: a descheduled control thread misses FCI
+// packets and the robot aborts with this reflex. The lab proxy's clients recover
+// and retry likewise. Only this exact, sole error qualifies; every other reflex
+// (collision, limits, user stop) still fails closed. Inputs are libfranka's
+// Errors string form, e.g. ["communication_constraints_violation"].
+inline constexpr const char* timing_reflex = "[\"communication_constraints_violation\"]";
+
+inline bool is_timing_reflex(bool reflex_mode, const std::string& last_motion_errors,
+                             const std::string& current_errors) {
+    return reflex_mode && last_motion_errors == timing_reflex &&
+           (current_errors == "[]" || current_errors == timing_reflex);
+}
+
+// Sliding-window retry limit: a reflex storm means timing is badly broken.
+class RetryBudget {
+public:
+    RetryBudget(int limit, Clock::duration window) : limit_(limit), window_(window) {}
+
+    bool consume(Clock::time_point now) {
+        while (!used_.empty() && now - used_.front() >= window_) used_.pop_front();
+        if (static_cast<int>(used_.size()) >= limit_) return false;
+        used_.push_back(now);
+        return true;
+    }
+    void reset() { used_.clear(); }
+    int limit() const { return limit_; }
+
+private:
+    int limit_;
+    Clock::duration window_;
+    std::deque<Clock::time_point> used_;
+};
 
 class Control {
 public:

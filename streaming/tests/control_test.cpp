@@ -90,6 +90,28 @@ void test_control() {
     rejects([&] { unsafe.step(q, {}, {}, Target{goal, now, 1}, now, false); });
 }
 
+void test_timing_retry() {
+    const std::string comm = "[\"communication_constraints_violation\"]";
+    require(is_timing_reflex(true, comm, "[]"), "pure communication reflex must retry");
+    require(is_timing_reflex(true, comm, comm), "still-latched communication error must retry");
+    require(!is_timing_reflex(false, comm, "[]"), "only Reflex mode may retry (not user stop)");
+    require(!is_timing_reflex(true, "[\"cartesian_reflex\"]", "[]"), "collisions never retry");
+    require(!is_timing_reflex(true, "[\"communication_constraints_violation\", \"joint_reflex\"]",
+                              "[]"), "mixed reflexes never retry");
+    require(!is_timing_reflex(true, comm, "[\"joint_reflex\"]"), "other active errors never retry");
+    require(!is_timing_reflex(true, "[]", "[]"), "no recorded reflex never retries");
+
+    const auto t0 = Clock::now();
+    RetryBudget budget(2, std::chrono::seconds(10));
+    require(budget.consume(t0) && budget.consume(t0 + std::chrono::seconds(1)), "budget allows two");
+    require(!budget.consume(t0 + std::chrono::seconds(9)), "third within window must fail");
+    require(budget.consume(t0 + std::chrono::seconds(10)), "oldest retry leaves the window");
+    budget.reset();
+    require(budget.consume(t0) && budget.consume(t0), "reset restores the budget");
+    RetryBudget disabled(0, std::chrono::seconds(10));
+    require(!disabled.consume(t0), "zero budget never retries");
+}
+
 void test_network() {
     asio::io_context io;
     std::atomic_int disconnected{0};
@@ -187,6 +209,7 @@ void test_network() {
 int main() {
     try {
         test_control();
+        test_timing_retry();
         test_network();
         std::cout << "Control and network checks passed; no robot connection opened.\n";
     } catch (const std::exception& exc) {

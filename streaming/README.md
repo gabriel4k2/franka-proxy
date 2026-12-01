@@ -61,7 +61,24 @@ Constructing the client connects but does not start control.
 | `close()`       | Stop if started, then close the connection    |
 
 Normal context-manager exit also closes the client. After stopping, call `start()`
-explicitly before sending more targets. There is no automatic error recovery.
+explicitly before sending more targets.
+
+**Timing reflexes are retried; nothing else is.** Windows gives no real-time
+guarantee, so a descheduled control thread can miss FCI packets and the robot
+aborts with `communication_constraints_violation` (the lab proxy's clients retry
+likewise). When that is the *only* recorded reflex error and the robot is in
+Reflex mode, the server waits for the arm to stop, calls
+`automaticErrorRecovery()`, waits for 300 ms of uninterrupted rest, reapplies
+impedance/collision settings and restarts control **holding at the measured
+pose** (the pre-reflex target is dropped). If the arm is still settling at that
+control entry, the motion is cancelled before any command and re-entered after
+rest (at most 3 times). A `target` sent meanwhile waits up to 8 s and is then
+validated against fresh state. At most
+`--timing-retries N` (default 3) recoveries per 10 s; beyond that, or with `0`,
+the stream fails closed as before. Collision, limit, user-stop and mixed reflexes
+always fail closed. Each retry is logged with local time on the server's stderr,
+and state reports `recoveries` (since `start`) and `last_recovery` (the libfranka
+message, including success rate and lost packets).
 
 A libfranka **network/transport exception is fatal**: a request failure returns
 `ok=false`, `restart_required=true` and a diagnostic, then closes the client and
@@ -69,9 +86,9 @@ listener. A transport exception in the arm-control worker also terminates the
 server. Exit status is nonzero; no libfranka object is silently reconnected or
 reused. Python closes its connection on a restart-required reply and never retries.
 Check the robot/FCI state and network, then restart the server manually. This does
-not recover a reflex or fix real-time timing. Idle disconnects are detected on the
-next state/control operation, not by background idle polling. Ordinary validation
-errors and non-network control/reflex failures retain their existing handling.
+not fix real-time timing. Idle disconnects are detected on the next state/control
+operation, not by background idle polling. Ordinary validation errors and
+non-timing control/reflex failures retain their existing handling.
 
 **Targets replace each other; they are not queued.** Pace your updates rather
 than submitting a trajectory in a tight loop. The server owns the 1 kHz loop.
