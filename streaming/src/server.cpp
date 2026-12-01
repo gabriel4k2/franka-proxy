@@ -3,12 +3,14 @@
 // See ../UPSTREAM.md and ../LICENSE.LeFranX (Apache-2.0).
 #include "control.hpp"
 #include "network.hpp"
+#include "gripper.hpp"
 
 #include <atomic>
 #include <csignal>
 #include <iostream>
 #include <mutex>
 #include <thread>
+#include <vector>
 #include <franka/robot.h>
 
 namespace {
@@ -19,18 +21,27 @@ using namespace streaming;
 
 class RobotSession {
 public:
-    RobotSession(const std::string& ip, bool realtime)
+    RobotSession(const std::string& ip, bool realtime, bool with_gripper)
         : robot_(ip, realtime ? franka::RealtimeConfig::kEnforce : franka::RealtimeConfig::kIgnore) {
         state_ = robot_.readOnce();
         sampled_ = Clock::now();
+        if (with_gripper) gripper_ = std::make_unique<GripperSession>(ip);
     }
     ~RobotSession() { stop(); }
 
-    void request_stop() { stop_requested_ = true; }
+    void request_stop() {
+        stop_requested_ = true;
+        if (gripper_) gripper_->cancel();
+    }
 
     Json handle(const Json& request) {
         const auto op = request.at("op").get<std::string>();
-        if (op == "start") start();
+        if (op == "start") {
+            if (request.value("require_gripper", false) && !gripper_)
+                throw std::runtime_error("LIBERO requires server --with-gripper");
+            if (gripper_) gripper_->check();
+            start();
+        }
         else if (op == "stop") stop();
         else if (op == "target") {
             if (!running_ || !ready_ || stop_requested_)
@@ -43,11 +54,21 @@ public:
                 if (!values[i].is_number()) throw std::invalid_argument("q must contain numbers");
                 q[i] = values[i].get<double>();
             }
+            int gripper_command = 0;
+            if (request.contains("gripper")) {
+                if (!gripper_) throw std::runtime_error("server was not started --with-gripper");
+                const auto& value = request.at("gripper");
+                if (!value.is_number_integer() || value < -1 || value > 1)
+                    throw std::invalid_argument("gripper must be -1 close, 0 hold or +1 open");
+                gripper_command = value.get<int>();
+            }
             // Validation and timestamping happen outside the real-time callback.
             std::lock_guard lock(mutex_);
             if (Clock::now() - sampled_ > std::chrono::milliseconds(100))
                 throw std::runtime_error("robot state is stale");
             check_target(q, state_.q);
+            if (gripper_) gripper_->check();
+            if (request.contains("gripper")) gripper_->set_command(gripper_command);
             target_ = Target{q, Clock::now(), ++sequence_};
             return {{"sequence", sequence_}};
         } else if (op != "state") {
@@ -174,13 +195,17 @@ private:
             sequence = applied_sequence_;
             sampled = sampled_;
         }
-        return {{"q", state.q}, {"dq", state.dq}, {"status", status}, {"message", message},
-                {"sequence", sequence}, {"robot_time", state.time.toSec()},
-                {"state_age", std::chrono::duration<double>(Clock::now() - sampled).count()},
-                {"control_command_success_rate", state.control_command_success_rate}};
+        if (status == "failed" && gripper_) gripper_->cancel();
+        Json result = {{"q", state.q}, {"dq", state.dq}, {"status", status}, {"message", message},
+                       {"sequence", sequence}, {"robot_time", state.time.toSec()},
+                       {"state_age", std::chrono::duration<double>(Clock::now() - sampled).count()},
+                       {"control_command_success_rate", state.control_command_success_rate}};
+        result["gripper"] = gripper_ ? gripper_->snapshot() : Json(nullptr);
+        return result;
     }
 
     franka::Robot robot_;
+    std::unique_ptr<GripperSession> gripper_;
     std::thread worker_;
     std::atomic_bool running_{false}, ready_{false}, stop_requested_{false};
     std::mutex mutex_;
@@ -196,16 +221,25 @@ private:
 
 int main(int argc, char** argv) {
     if (argc < 2 || std::string(argv[1]) == "--help") {
-        std::cout << "Usage: franka_stream_server ROBOT_IP [BIND_ADDRESS] [PORT] [--allow-non-realtime]\n"
-                     "Defaults: 127.0.0.1:5000, realtime enforced. Panda arm only.\n"
+        std::cout << "Usage: franka_stream_server ROBOT_IP [BIND_ADDRESS] [PORT] [--allow-non-realtime] [--with-gripper]\n"
+                     "Defaults: 127.0.0.1:5000, realtime enforced, gripper disabled.\n"
+                     "--with-gripper: measured width and async binary control (0.05 m/s, 20 N).\n"
                      "Stop the existing proxy first. No motion until a client sends start and target.\n";
         return argc < 2 ? 1 : 0;
     }
     try {
-        if (argc > 5 || (argc == 5 && std::string(argv[4]) != "--allow-non-realtime"))
-            throw std::invalid_argument("invalid arguments; use --help");
-        const auto address = asio::ip::make_address(argc >= 3 ? argv[2] : "127.0.0.1");
-        const auto port_text = argc >= 4 ? std::string(argv[3]) : "5000";
+        bool realtime = true, with_gripper = false;
+        std::vector<std::string> positional;
+        for (int i = 2; i < argc; ++i) {
+            const std::string arg = argv[i];
+            if (arg == "--allow-non-realtime") realtime = false;
+            else if (arg == "--with-gripper") with_gripper = true;
+            else if (arg.rfind("--", 0) == 0) throw std::invalid_argument("unknown option: " + arg);
+            else positional.push_back(arg);
+        }
+        if (positional.size() > 2) throw std::invalid_argument("invalid arguments; use --help");
+        const auto address = asio::ip::make_address(positional.empty() ? "127.0.0.1" : positional[0]);
+        const auto port_text = positional.size() < 2 ? std::string("5000") : positional[1];
         std::size_t used = 0;
         const auto port = std::stoul(port_text, &used);
         if (used != port_text.size() || port == 0 || port > 65535)
@@ -213,9 +247,12 @@ int main(int argc, char** argv) {
         std::signal(SIGINT, interrupt);
         std::signal(SIGTERM, interrupt);
         asio::io_context io;
-        RobotSession robot(argv[1], argc != 5);
+        RobotSession robot(argv[1], realtime, with_gripper);
         Network network(io, {address, static_cast<unsigned short>(port)},
-                        [&](const Json& request) { return robot.handle(request); },
+                        [&](const Json& request) {
+                            try { return robot.handle(request); }
+                            catch (...) { robot.request_stop(); throw; }
+                        },
                         [&] { robot.request_stop(); });
         std::cout << "Streaming server on " << address << ':' << port << '\n';
         while (!interrupted) {

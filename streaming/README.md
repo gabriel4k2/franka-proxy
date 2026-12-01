@@ -54,8 +54,8 @@ Constructing the client connects but does not start control.
 
 | Method          | What it does                                  |
 | --------------- | --------------------------------------------- |
-| `start()`       | Begin control at rest; no homing              |
-| `set_target(q)` | Submit seven absolute joint angles in radians |
+| `start(require_gripper=False)` | Begin control at rest; optionally require gripper capability |
+| `set_target(q, gripper=None)` | Submit seven absolute joint angles plus optional binary fingers |
 | `get_state()`   | Read measured joints, status and diagnostics  |
 | `stop()`        | Brake and end control                         |
 | `close()`       | Stop if started, then close the connection    |
@@ -69,6 +69,43 @@ than submitting a trajectory in a tight loop. The server owns the 1 kHz loop.
 Acceptance is not arrival. Even the state's `sequence` only reports a consumed
 target. Monitor state for faults; do not count acknowledgements as completed motion.
 The client closes after ambiguous I/O failures rather than retrying.
+
+## Optional Panda gripper
+
+The operator can enable `--with-gripper` at server launch. Default behavior is
+still arm-only. This opens a separate libfranka gripper connection and reads width;
+it never homes or moves fingers at startup. Check homing and mounted fingers
+manually: invalid maximum width fails rather than triggering automatic recovery.
+
+`get_state()` adds `gripper` (null when disabled), containing measured `width_m`,
+`max_width_m`, `is_grasped`, gripper `robot_time`, latest accepted `command`,
+`issued_command`, `busy` and `command_succeeded`. Width is in **metres**, not the
+legacy Python controller's integer millimetres. Reads work without starting control.
+The last result is meaningful after an issued command finishes; it is not a
+per-target acknowledgment. Arm and gripper state are not synchronized.
+
+Use `start(require_gripper=True)` before submitting combined targets. An old or
+arm-only server is rejected before control starts. Optional `set_target` gripper
+values use **executor polarity**: `+1` open, `-1` close/grasp, `0` retain the last
+intent (including leaving the initial opening untouched). An omitted gripper field
+leaves it alone. Raw LIBERO polarity must be inverted by the policy adapter.
+
+The gripper runs move/grasp on a separate async worker, never on the 1 kHz arm
+callback. Open moves to the homed maximum; close grasps toward zero at **0.05 m/s,
+20 N**, accepting objects up to the homed width. These fixed bring-up settings
+need operator/tool validation; this is binary control, not native LIBERO OSC.
+Repeated signs do not restart a command. A reversal waits for the current command
+to finish, and only the latest pending sign is retained. A failed grasp is exposed
+without retry; opening failures and libfranka exceptions reject subsequent requests.
+
+Target validation covers joints and gripper intent before acceptance. A rejected
+request asks the arm to brake and cancels gripper work. Stop/disconnect discards
+pending gripper intents and stops in-flight motion; it does not automatically open
+or release an object. A process crash/network failure cannot guarantee cancellation.
+The arm's 0.5 s target watchdog does not cancel an independent gripper operation.
+Acceptance means submission, not arrival or grasp success. Deploy the updated
+server binary **and** Python module together. Hardware behavior and Windows remain
+unverified; existing offline tests do not exercise a physical gripper.
 
 ## Limits and stopping
 

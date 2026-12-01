@@ -19,12 +19,14 @@ class FrankaStream:
         self._buffer = bytearray()
         self._lock = threading.Lock()
         self._started = False
+        self._gripper_enabled = False
 
     def _disconnect(self) -> None:
         if self._socket is not None:
             self._socket.close()
             self._socket = None
         self._started = False
+        self._gripper_enabled = False
         self._buffer.clear()
 
     def _request(self, request: dict[str, Any]) -> dict[str, Any]:
@@ -55,18 +57,34 @@ class FrankaStream:
                 raise RuntimeError(response.get("error", "server rejected request"))
             return response
 
-    def start(self) -> dict[str, Any]:
-        state = self._request({"op": "start"})
+    def start(self, *, require_gripper: bool = False) -> dict[str, Any]:
+        request = {"op": "start"}
+        if require_gripper:
+            # Old servers ignore unknown request fields. Check their capability
+            # before start so that they cannot silently execute arm-only LIBERO.
+            if not isinstance(self.get_state().get("gripper"), dict):
+                raise RuntimeError("rebuild streaming server and launch with --with-gripper")
+            request["require_gripper"] = True
+        state = self._request(request)
         if state["status"] == "failed":
             raise RuntimeError(state["message"])
         self._started = True
+        self._gripper_enabled = isinstance(state.get("gripper"), dict)
         return state
 
-    def set_target(self, q: Sequence[float]) -> int:
+    def set_target(self, q: Sequence[float], *, gripper: int | None = None) -> int:
+        """Accept joints plus optional -1 close / 0 hold / +1 open; not arrival."""
         values = [float(value) for value in q]
         if len(values) != 7 or not all(math.isfinite(value) for value in values):
             raise ValueError("target must contain seven finite joint angles")
-        return self._request({"op": "target", "q": values})["sequence"]
+        request = {"op": "target", "q": values}
+        if gripper is not None:
+            if type(gripper) is not int or gripper not in (-1, 0, 1):
+                raise ValueError("gripper must be -1 close, 0 hold or +1 open")
+            if not self._started or not self._gripper_enabled:
+                raise RuntimeError("gripper targets require a started --with-gripper session")
+            request["gripper"] = gripper
+        return self._request(request)["sequence"]
 
     def get_state(self) -> dict[str, Any]:
         return self._request({"op": "state"})
